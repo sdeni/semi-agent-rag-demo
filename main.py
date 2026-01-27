@@ -3,14 +3,15 @@ from __future__ import annotations
 import json
 import os
 import uuid
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import List, Protocol
+from typing import Any, Callable, Dict, List, Protocol
 
 import numpy as np
 from dotenv import load_dotenv
 from flask import Flask, redirect, render_template_string, request, url_for
 from mistralai import Mistral
+from mistralai.models import Function, Tool
 
 
 # ---- Configuration ----
@@ -25,6 +26,15 @@ DATA_PATH = os.getenv("NOTES_DATA_PATH", "notes.json")
 
 # ---- Provider Abstraction (minimally coupled to Mistral) ----
 class LLMProvider(Protocol):
+    def chat_with_tools(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Tool],
+        temperature: float = 0.2,
+        max_tokens: int = 512,
+    ) -> Dict[str, Any]:
+        ...
+
     def generate_title(self, text: str) -> str:
         ...
 
@@ -51,8 +61,31 @@ class MistralProvider:
                 {"role": "user", "content": user},
             ],
         )
-        # The SDK returns a structured response; we keep parsing minimal for demo.
         return response.choices[0].message.content or ""
+
+    def chat_with_tools(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Tool],
+        temperature: float = 0.2,
+        max_tokens: int = 512,
+    ) -> Dict[str, Any]:
+        response = self.client.chat.complete(
+            model=self.chat_model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            messages=messages,
+            tools=tools,
+        )
+        # Convert the structured assistant message into a plain dict for simpler handling.
+        msg = response.choices[0].message
+        payload: Dict[str, Any] = {
+            "role": "assistant",
+            "content": msg.content,
+        }
+        if msg.tool_calls:
+            payload["tool_calls"] = [tc.model_dump() for tc in msg.tool_calls]
+        return payload
 
     def generate_title(self, text: str) -> str:
         system = (
@@ -102,7 +135,6 @@ class MistralProvider:
             ids = parsed.get("relevant_ids", [])
             return [i for i in ids if isinstance(i, str)]
         except json.JSONDecodeError:
-            # Fallback: if the model doesn't return valid JSON, keep all candidates.
             return [n.id for n in candidates]
 
 
@@ -114,6 +146,15 @@ class Note:
     text: str
     embedding: List[float]
     created_at: str
+
+
+def _note_public_dict(note: Note) -> Dict[str, Any]:
+    return {
+        "id": note.id,
+        "title": note.title,
+        "text": note.text,
+        "created_at": note.created_at,
+    }
 
 
 class NotesStore:
@@ -141,21 +182,27 @@ class NotesStore:
         return note
 
     def list_all(self) -> List[Note]:
-        # Newest first to make the demo feel more alive.
         return sorted(self.notes, key=lambda n: n.created_at, reverse=True)
 
 
 # ---- MCP-style Server (tool layer) ----
 class NotesMCPServer:
     """
-    Minimal MCP-style server: a thin tool layer over storage + provider.
-    This is intentionally simple and framework-free for teaching purposes.
+    Minimal MCP-style server: exposes tools and executes them.
+    The agent decides which tool to call; this layer just runs them.
     """
 
     def __init__(self, store: NotesStore, provider: LLMProvider):
         self.store = store
         self.provider = provider
 
+        self._tool_handlers: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {
+            "add_note": self._tool_add_note,
+            "list_notes": self._tool_list_notes,
+            "search_notes": self._tool_search_notes,
+        }
+
+    # -- Core capabilities --
     def add_note(self, text: str) -> Note:
         title = self.provider.generate_title(text)
         embedding = self.provider.embed_texts([text])[0]
@@ -195,8 +242,176 @@ class NotesMCPServer:
         relevant_ids = set(self.provider.filter_relevant_ids(query, candidates))
         if not relevant_ids:
             return candidates
-
         return [n for n in candidates if n.id in relevant_ids]
+
+    # -- MCP tool definitions --
+    def tools(self) -> List[Tool]:
+        return [
+            Tool(
+                type="function",
+                function=Function(
+                    name="add_note",
+                    description="Add a new note from free text. Use when the user is writing or saving something.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string", "description": "The note text to save."}
+                        },
+                        "required": ["text"],
+                    },
+                ),
+            ),
+            Tool(
+                type="function",
+                function=Function(
+                    name="list_notes",
+                    description="List all notes. Use when the user asks to see all the nodes.",
+                    parameters={
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                    },
+                ),
+            ),
+            Tool(
+                type="function",
+                function=Function(
+                    name="search_notes",
+                    description="Search notes by meaning. Use when the user is trying to recall something.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "The search query."},
+                            "top_k": {
+                                "type": "integer",
+                                "description": "How many candidates to consider (default 5).",
+                                "default": 5,
+                            },
+                        },
+                        "required": ["query"],
+                    },
+                ),
+            ),
+        ]
+
+    # -- MCP tool execution --
+    def execute_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        handler = self._tool_handlers.get(name)
+        if not handler:
+            return {"error": f"Unknown tool: {name}"}
+        return handler(arguments)
+
+    def _tool_add_note(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        text = str(arguments.get("text") or "").strip()
+        if not text:
+            return {"error": "text is required"}
+        note = self.add_note(text)
+        return {"note": _note_public_dict(note)}
+
+    def _tool_list_notes(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        notes = [_note_public_dict(n) for n in self.list_notes()]
+        return {"notes": notes, "count": len(notes)}
+
+    def _tool_search_notes(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        query = str(arguments.get("query") or "").strip()
+        top_k = int(arguments.get("top_k") or 5)
+        if not query:
+            return {"error": "query is required"}
+        results = [_note_public_dict(n) for n in self.search_notes(query, top_k=top_k)]
+        return {"results": results, "count": len(results)}
+
+
+# ---- Agent loop: model decides which tools to call ----
+SYSTEM_PROMPT = (
+    "You are a helpful notes assistant. "
+    "You can save notes, list notes, and search notes using tools. "
+    "Decide when to call tools. "
+    "When you save something, call add_note. "
+    "When you need to recall something, call search_notes. "
+    "When asked what exists, call list_notes. "
+    "After using tools, respond with a short, clear answer."
+)
+
+
+def _parse_tool_arguments(raw_args: Any) -> Dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            return json.loads(raw_args)
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def run_agent_turn(
+    provider: LLMProvider,
+    mcp: NotesMCPServer,
+    chat_history: List[Dict[str, Any]],
+    user_input: str,
+    max_steps: int = 6,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
+    """
+    Runs a single agent turn with tool-calling.
+    Returns: updated_history, tool_traces, final_answer
+    """
+    tool_traces: List[Dict[str, Any]] = []
+
+    messages: List[Dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages.extend(chat_history)
+    messages.append({"role": "user", "content": user_input})
+
+    tools = mcp.tools()
+
+    final_answer = ""
+
+    for _ in range(max_steps):
+        assistant_msg = provider.chat_with_tools(messages=messages, tools=tools, temperature=0.1)
+        tool_calls = assistant_msg.get("tool_calls") or []
+
+        if tool_calls:
+            # Record the assistant tool call message.
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": assistant_msg.get("content"),
+                    "tool_calls": tool_calls,
+                }
+            )
+
+            # Execute each tool and append tool messages.
+            for tc in tool_calls:
+                fn = (tc.get("function") or {})
+                tool_name = fn.get("name") or ""
+                arguments = _parse_tool_arguments(fn.get("arguments"))
+
+                result = mcp.execute_tool(tool_name, arguments)
+                tool_traces.append(
+                    {
+                        "tool": tool_name,
+                        "arguments": arguments,
+                        "result": result,
+                    }
+                )
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id"),
+                        "name": tool_name,
+                        "content": json.dumps(result, ensure_ascii=True),
+                    }
+                )
+            continue
+
+        # No tool calls: we have a final assistant response.
+        final_answer = str(assistant_msg.get("content") or "").strip()
+        messages.append({"role": "assistant", "content": final_answer})
+        break
+
+    # Persist only the non-system part of the updated conversation.
+    updated_history = messages[1:]
+    return updated_history, tool_traces, final_answer
 
 
 # ---- Flask App ----
@@ -210,42 +425,76 @@ provider = MistralProvider(
 store = NotesStore(DATA_PATH)
 mcp = NotesMCPServer(store=store, provider=provider)
 
+# In-memory conversation state for demo purposes.
+CHAT_HISTORY: List[Dict[str, Any]] = []
+LAST_TRACES: List[Dict[str, Any]] = []
+
 
 PAGE_TEMPLATE = """
 <!doctype html>
-<title>Notes MCP Demo</title>
+<title>Notes MCP Agent Demo</title>
 <style>
-  body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; }
+  body { font-family: system-ui, sans-serif; max-width: 980px; margin: 2rem auto; }
   h1 { margin-bottom: 0.25rem; }
   .muted { color: #666; margin-top: 0; }
   form { margin: 1.25rem 0; padding: 1rem; border: 1px solid #ddd; border-radius: 8px; }
-  textarea, input[type=text] { width: 100%; padding: 0.5rem; font-size: 1rem; }
-  button { margin-top: 0.5rem; padding: 0.5rem 0.9rem; font-size: 1rem; }
-  .note { border: 1px solid #eee; border-radius: 8px; padding: 0.75rem 1rem; margin: 0.75rem 0; }
-  .note-title { margin: 0 0 0.25rem; }
-  .note-meta { color: #777; font-size: 0.9rem; margin: 0 0 0.5rem; }
-  .badge { display: inline-block; padding: 0.1rem 0.4rem; border-radius: 999px; background: #f2f2f2; font-size: 0.8rem; }
+  input[type=text] { width: 100%; padding: 0.6rem; font-size: 1.05rem; }
+  button { margin-top: 0.6rem; padding: 0.55rem 1rem; font-size: 1rem; }
+  .row { display: grid; grid-template-columns: 2fr 1fr; gap: 1.25rem; }
+  .panel { border: 1px solid #eee; border-radius: 8px; padding: 0.75rem 1rem; }
+  .msg { padding: 0.6rem 0.75rem; border-radius: 8px; margin: 0.5rem 0; }
+  .user { background: #f6f8ff; }
+  .assistant { background: #f7f7f7; }
+  pre { white-space: pre-wrap; word-break: break-word; background: #fafafa; padding: 0.6rem; border-radius: 6px; border: 1px solid #eee; }
+  .note { border: 1px solid #eee; border-radius: 8px; padding: 0.6rem 0.8rem; margin: 0.5rem 0; }
+  .note-title { margin: 0 0 0.2rem; font-size: 1rem; }
+  .note-meta { color: #777; font-size: 0.85rem; margin: 0 0 0.4rem; }
+  .badge { display: inline-block; padding: 0.08rem 0.45rem; border-radius: 999px; background: #f2f2f2; font-size: 0.78rem; }
 </style>
 
-<h1>Notes MCP Demo</h1>
-<p class="muted">Single user, in-memory store + JSON persistence, LLM titles, embeddings search.</p>
+<h1>Notes MCP Agent Demo</h1>
+<p class="muted">Single input. The model decides which MCP-style tool(s) to call.</p>
 
-<form method="post" action="{{ url_for('add_note') }}">
-  <h3>Add Note</h3>
-  <textarea name="text" rows="4" placeholder="Write your note here..." required></textarea>
-  <button type="submit">Add Note</button>
+<form method="post" action="{{ url_for('chat') }}">
+  <label for="message"><strong>Ask or tell the notes assistant</strong></label>
+  <input id="message" type="text" name="message" placeholder="e.g., Remember: Anna dislikes mushrooms. Or: What did I write about food?" required />
+  <button type="submit">Send</button>
 </form>
 
-<form method="get" action="{{ url_for('index') }}">
-  <h3>Search Notes</h3>
-  <input type="text" name="q" value="{{ query }}" placeholder="e.g., partner preferences in food" />
-  <button type="submit">Search</button>
-</form>
+<div class="row">
+  <div class="panel">
+    <h2>Conversation</h2>
+    {% if conversation %}
+      {% for msg in conversation %}
+        {% if msg.role == 'user' %}
+          <div class="msg user"><strong>You:</strong> {{ msg.content }}</div>
+        {% elif msg.role == 'assistant' and msg.content %}
+          <div class="msg assistant"><strong>Assistant:</strong> {{ msg.content }}</div>
+        {% endif %}
+      {% endfor %}
+    {% else %}
+      <p>No conversation yet.</p>
+    {% endif %}
+  </div>
 
-{% if query %}
-  <h2>Results for: "{{ query }}"</h2>
-  {% if results %}
-    {% for note in results %}
+  <div class="panel">
+    <h2>Tool Trace</h2>
+    {% if traces %}
+      {% for t in traces %}
+        <p><strong>{{ t.tool }}</strong></p>
+        <pre>args = {{ t.arguments | tojson }}</pre>
+        <pre>result = {{ t.result | tojson }}</pre>
+      {% endfor %}
+    {% else %}
+      <p>No tools called on the last turn.</p>
+    {% endif %}
+  </div>
+</div>
+
+<div class="panel" style="margin-top: 1.25rem;">
+  <h2>All Notes (Raw Store)</h2>
+  {% if notes %}
+    {% for note in notes %}
       <div class="note">
         <h3 class="note-title">{{ note.title }}</h3>
         <p class="note-meta">{{ note.created_at }} • <span class="badge">{{ note.id }}</span></p>
@@ -253,41 +502,47 @@ PAGE_TEMPLATE = """
       </div>
     {% endfor %}
   {% else %}
-    <p>No matching notes found.</p>
+    <p>No notes yet.</p>
   {% endif %}
-  <hr />
-{% endif %}
+</div>
 
-<h2>All Notes</h2>
-{% if notes %}
-  {% for note in notes %}
-    <div class="note">
-      <h3 class="note-title">{{ note.title }}</h3>
-      <p class="note-meta">{{ note.created_at }} • <span class="badge">{{ note.id }}</span></p>
-      <div>{{ note.text }}</div>
-    </div>
-  {% endfor %}
-{% else %}
-  <p>No notes yet. Add one above.</p>
-{% endif %}
+<form method="post" action="{{ url_for('reset_chat') }}" style="margin-top: 1rem;">
+  <button type="submit">Reset Conversation</button>
+</form>
 """
 
 
 @app.get("/")
 def index():
-    query = (request.args.get("q") or "").strip()
-    results: List[Note] = []
-    if query:
-        results = mcp.search_notes(query)
     notes = mcp.list_notes()
-    return render_template_string(PAGE_TEMPLATE, notes=notes, results=results, query=query)
+    return render_template_string(
+        PAGE_TEMPLATE,
+        conversation=CHAT_HISTORY,
+        traces=LAST_TRACES,
+        notes=[_note_public_dict(n) for n in notes],
+    )
 
 
-@app.post("/add")
-def add_note():
-    text = (request.form.get("text") or "").strip()
-    if text:
-        mcp.add_note(text)
+@app.post("/chat")
+def chat():
+    global CHAT_HISTORY, LAST_TRACES
+
+    user_input = str(request.form.get("message") or "").strip()
+    if user_input:
+        CHAT_HISTORY, LAST_TRACES, _ = run_agent_turn(
+            provider=provider,
+            mcp=mcp,
+            chat_history=CHAT_HISTORY,
+            user_input=user_input,
+        )
+    return redirect(url_for("index"))
+
+
+@app.post("/reset")
+def reset_chat():
+    global CHAT_HISTORY, LAST_TRACES
+    CHAT_HISTORY = []
+    LAST_TRACES = []
     return redirect(url_for("index"))
 
 
@@ -295,4 +550,5 @@ if __name__ == "__main__":
     if not MISTRAL_API_KEY:
         raise RuntimeError("MISTRAL_API_KEY is not set. Put it in your .env file.")
 
-    app.run(debug=True, port=5001)
+    # Use debug=False to avoid the reloader spawning extra processes during demos.
+    app.run(debug=False, port=5001)
