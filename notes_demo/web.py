@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from flask import Flask, redirect, render_template_string, request, url_for
+from flask import Flask, redirect, render_template_string, request, url_for, render_template
 
 from .agent import run_agent_turn
 from .config import Settings
@@ -111,6 +111,7 @@ def create_app(settings: Settings) -> Flask:
     @app.get("/")
     def index():
         notes = mcp.list_notes()
+
         return render_template_string(
             PAGE_TEMPLATE,
             conversation=chat_history,

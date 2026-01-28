@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Dict, List, Tuple
 
 from .mcp_server import NotesMCPServer
 from .provider import LLMProvider
 
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
     "You are a helpful notes assistant. "
@@ -76,6 +79,8 @@ def run_agent_turn(
                         "result": result,
                     }
                 )
+
+                logger.info(f"Executed tool {tool_name}: {arguments} -> {result}")
 
                 messages.append(
                     {
